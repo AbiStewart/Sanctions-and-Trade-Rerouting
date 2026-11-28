@@ -1,0 +1,427 @@
+---
+title: "Trade rerouting as a response to sanctions: Did Western exports to Russia's neighbours rise as direct exports fell?"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+
+
+
+After the 2022 sanctions, did exports of sanctioned-type goods from the West to Russia's neighbours rise while direct exports to Russia fell, and did the hubs' own exports to Russia rise too?
+
+The three flows
+
+| Flow | Who reports it | Meaning |
+|------|----------------|---------|
+| A | US, UK, EU countries | Western exports to Russia (direct) |
+| B | US, UK, EU countries | Western exports to the hubs (Armenia, Kazakhstan, Kyrgyzstan) |
+| C | The hubs | Hub exports to Russia |
+
+The two product groups
+
+CHPL = the 50 HS6 codes on the Common High Priority List (sanctions-type goods).
+Control = processed foods (HS chapters 19, 20 and 21), which are not what the sanctions target. The control allows us to see what happened to trade in general in order to compare what happened to sanctioned goods. 
+---
+
+
+Requirements. The analysis uses R with the packages tidyverse, comtradr, scales and fixest. To re-download the data you need a free UN Comtrade API key (available from the UN Comtrade website under My Comtrade > My API portal). The downloaded data is included in the data_raw folder, so the analysis can be rerun without a key.
+
+
+---
+
+# Step 1.Library and scope
+fix the scope in one place so the whole analysis is reproducible. Small scope is deliberate.
+
+```{r scope}
+library(tidyverse)
+library(comtradr)
+library(scales)
+library(fixest)
+
+dir.create("data_raw", showWarnings = FALSE)
+dir.create("outputs",  showWarnings = FALSE)
+
+years <- 2019:2024
+
+# Western exporters (flow A and B reporters). EU countries report individually.
+west <- c("USA", "GBR", "DEU", "ITA", "FRA", "POL", "NLD")
+
+# Russia's neighbours ("hubs")
+hubs <- c("ARM", "KAZ", "KGZ")
+
+# Control group: processed food chapters (2-digit HS)
+control_codes <- c("19", "20", "21")
+
+flow_labels <- c(
+  A_to_RUS      = "A: West to Russia",
+  B_to_hubs     = "B: West to hubs",
+  C_hubs_to_RUS = "C: hubs to Russia"
+)
+```
+
+---
+
+# Step 2. The CHPL product list
+This is a list of 50 six-digit HS codes (tiers 1 to 4) that the US, EU, UK and Japan flagged as products critical for producing Russian weapons. Data sourced from BIS page (2024).
+
+
+```{r chpl}
+chpl <- tribble(
+  ~hs6,     ~tier,
+  "854231", "Tier 1", "854232", "Tier 1", "854233", "Tier 1", "854239", "Tier 1",
+  "851762", "Tier 2", "852691", "Tier 2", "853221", "Tier 2", "853224", "Tier 2", "854800", "Tier 2",
+  "847150", "Tier 3.A", "850440", "Tier 3.A", "851769", "Tier 3.A", "852589", "Tier 3.A",
+  "852910", "Tier 3.A", "852990", "Tier 3.A", "853669", "Tier 3.A", "853690", "Tier 3.A",
+  "854110", "Tier 3.A", "854121", "Tier 3.A", "854129", "Tier 3.A", "854130", "Tier 3.A",
+  "854149", "Tier 3.A", "854151", "Tier 3.A", "854159", "Tier 3.A", "854160", "Tier 3.A",
+  "848210", "Tier 3.B", "848220", "Tier 3.B", "848230", "Tier 3.B", "848250", "Tier 3.B",
+  "880730", "Tier 3.B", "901310", "Tier 3.B", "901380", "Tier 3.B", "901420", "Tier 3.B", "901480", "Tier 3.B",
+  "847180", "Tier 4.A", "848610", "Tier 4.A", "848620", "Tier 4.A", "848640", "Tier 4.A",
+  "853400", "Tier 4.A", "854320", "Tier 4.A", "902750", "Tier 4.A", "903020", "Tier 4.A",
+  "903032", "Tier 4.A", "903039", "Tier 4.A", "903082", "Tier 4.A",
+  "845710", "Tier 4.B", "845811", "Tier 4.B", "845891", "Tier 4.B", "845961", "Tier 4.B", "846693", "Tier 4.B"
+)
+
+
+```
+
+---
+
+# Step 3. Data
+Comtrade annual exports 2019 to 2024 saved as CSV. 
+
+
+```{r pull_function}
+empty_tbl <- tibble(
+  flow = character(), grp = character(), year = integer(),
+  reporter = character(), partner = character(),
+  code = character(), value = numeric()
+)
+
+pull_flow <- function(reporter, partner, flow_label, group_label) {
+  file <- file.path("data_raw",
+                    paste(flow_label, reporter, partner, group_label, sep = "_"))
+  file <- paste0(file, ".csv")
+  if (file.exists(file)) return(invisible(NULL))
+
+  codes  <- if (group_label == "CHPL") chpl$hs6 else control_codes
+  chunks <- split(codes, ceiling(seq_along(codes) / 25))  # 25 codes per call
+
+  res <- map_dfr(chunks, function(cd) {
+    out <- tryCatch(
+      ct_get_data(
+        reporter       = reporter,
+        partner        = partner,
+        commodity_code = cd,
+        start_date     = min(years),
+        end_date       = max(years),
+        flow_direction = "export"
+      ),
+      error = function(e) {
+        message("No data / error: ", reporter, " -> ", partner,
+                " (", group_label, "): ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (is.null(out) || nrow(out) == 0) return(tibble())
+    out
+  })
+
+  if (nrow(res) == 0) {
+    write_csv(empty_tbl, file)   # remember that we tried
+    return(invisible(NULL))
+  }
+
+  res |>
+    transmute(
+      flow     = flow_label,
+      grp      = group_label,
+      year     = ref_year,
+      reporter = reporter_iso,
+      partner  = partner_iso,
+      code     = as.character(cmd_code),
+      value    = primary_value
+    ) |>
+    write_csv(file)
+  invisible(NULL)
+}
+```
+
+
+download full data:  
+
+```{r pull_all}
+jobs <- bind_rows(
+  tibble(reporter = west, partner = "RUS", flow_label = "A_to_RUS"),
+  crossing(reporter = west, partner = hubs) |> mutate(flow_label = "B_to_hubs"),
+  tibble(reporter = hubs, partner = "RUS", flow_label = "C_hubs_to_RUS")
+) |>
+  crossing(group_label = c("CHPL", "Control"))
+
+pwalk(jobs, pull_flow)
+```
+
+---
+
+# Step 4. check coverage and data cleaning
+Real trade data has gaps from countries that didn't report trade data for some years. Before analysing anything, check who reported the data. If a country is missing some years, this would effect results showing movements that have nothing to do with sanctions. I therefore kept only countries that reported in all six years (2019 to 2024). No reporters were excluded as dropped reporters table was empty
+
+
+```{r load}
+raw <- list.files("data_raw", pattern = "\\.csv$", full.names = TRUE) |>
+  map_dfr(read_csv,
+          col_types = cols(code = col_character(), .default = col_guess())) |>
+  mutate(value = replace_na(value, 0))
+
+glimpse(raw)
+```
+
+Coverage check: Rows show who reported; columns show years. Gaps (missing years) are a problem.
+
+```{r coverage}
+raw |>
+  distinct(flow, reporter, year) |>
+  mutate(present = "yes") |>
+  pivot_wider(names_from = year, values_from = present, values_fill = "NO") |>
+  arrange(flow, reporter) |>
+  print(n = 50)
+```
+
+Keep only reporters with data in all six year for each flow so we are comparing like with like to keep sample the same across years. A fall and rise would be due to changes in trade rather than a country joining or leaving the data.
+
+
+```{r balanced}
+ok <- raw |>
+  group_by(flow, reporter) |>
+  summarise(n_years = n_distinct(year), .groups = "drop") |>
+  filter(n_years == length(years))
+
+raw_ok <- semi_join(raw, ok, by = c("flow", "reporter"))
+
+
+anti_join(distinct(raw, flow, reporter), ok, by = c("flow", "reporter"))
+```
+
+
+
+HS version check: The CHPL uses HS 2022 codes, and some codes may not exist under the same number before 2022. If a code shows zeros for 2019 to 2021 but positive values after, its before/after change is partly a classification artefact rather than a real change in trade. I checked all 50 codes for this pattern and six codes had no trade before 2022. I kept this in the main analysis and repeated the analysis without them for a robustness check which can be found at the end. 
+
+```{r hs_check}
+raw_ok |>
+  filter(flow == "A_to_RUS", grp == "CHPL") |>
+  group_by(code, year) |>
+  summarise(v = sum(value), .groups = "drop") |>
+  pivot_wider(names_from = year, values_from = v, values_fill = 0) |>
+  arrange(code) |>
+  print(n = 60)
+```
+
+
+
+
+---
+
+# Step 5. Build the aggregates
+add up trade values (USD) into totals for each flow and product group per year, and separately per hub. Each total is set to 100 in 2021 (last full year before invasion) so that changes are easier to compare to 2022.
+
+```{r aggregate}
+# Totals by flow x group x year
+agg_total <- raw_ok |>
+  group_by(flow, grp, year) |>
+  summarise(value = sum(value), .groups = "drop") |>
+  complete(flow, grp, year = years, fill = list(value = 0))
+
+# By hub (flows B and C only)
+agg_hub <- raw_ok |>
+  filter(flow != "A_to_RUS") |>
+  mutate(hub = if_else(flow == "B_to_hubs", partner, reporter)) |>
+  group_by(flow, grp, hub, year) |>
+  summarise(value = sum(value), .groups = "drop") |>
+  complete(nesting(flow, grp, hub), year = years, fill = list(value = 0))
+
+# Helper: index each series so that 2021 = 100
+add_index <- function(df, ...) {
+  df |>
+    group_by(...) |>
+    mutate(base  = value[year == 2021],
+           index = if_else(base > 0, 100 * value / base, NA_real_)) |>
+    ungroup()
+}
+```
+
+---
+
+# Step 6. Plots of main results
+
+Figure 1 shows three charts side by side for each trade flow with the CHPL vs control indexed at 100 for 2021. A line below 100 means trade fell relative to 2021, above 100 means it rose. The dashed line marks the February 2022 invasion. (Annual data, so 2022 is the first sanctioned year)
+
+
+```{r fig1}
+p1 <- agg_total |>
+  add_index(flow, grp) |>
+  ggplot(aes(year, index, colour = grp)) +
+  geom_hline(yintercept = 100, colour = "grey70") +
+  geom_vline(xintercept = 2021.5, linetype = "dashed") +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  facet_wrap(~flow, nrow = 1, scales = "free_y",
+             labeller = as_labeller(flow_labels)) +
+  scale_x_continuous(breaks = years) +
+  labs(title = "Exports of sanctions-type goods vs processed food, indexed (2021 = 100)",
+       x = NULL, y = "Index", colour = "Product group",
+       caption = "Source: UN Comtrade (reporter-declared exports). Author's calculations.") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+
+p1
+ggsave("outputs/fig1_index_all_flows.png", p1, width = 11, height = 4.2, dpi = 200)
+```
+
+# Figure 2: the same in dollars (CHPL only)
+
+an index can make small flows look large, figure 2 gives actual size of flow and shows real scale. 
+
+```{r fig2}
+p2 <- agg_total |>
+  filter(grp == "CHPL") |>
+  ggplot(aes(year, value / 1e6)) +
+  geom_col(fill = "#2c5f8a") +
+  facet_wrap(~flow, nrow = 1, scales = "free_y",
+             labeller = as_labeller(flow_labels)) +
+  scale_x_continuous(breaks = years) +
+  labs(title = "CHPL goods: exports in US$ million",
+       x = NULL, y = "US$ million",
+       caption = "Source: UN Comtrade. Author's calculations.") +
+  theme_minimal(base_size = 11)
+
+p2
+ggsave("outputs/fig2_chpl_dollars.png", p2, width = 11, height = 4, dpi = 200)
+```
+
+# Figure 3: by hub (CHPL only)
+Figure 3 splits by country to see whether each country behaves differently. It shows only sanction type goods. Indexed so 2021=100. 
+
+```{r fig3}
+p3 <- agg_hub |>
+  filter(grp == "CHPL") |>
+  add_index(flow, hub) |>
+  ggplot(aes(year, index, colour = hub)) +
+  geom_hline(yintercept = 100, colour = "grey70") +
+  geom_vline(xintercept = 2021.5, linetype = "dashed") +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  facet_wrap(~flow, nrow = 1, scales = "free_y",
+             labeller = as_labeller(flow_labels)) +
+  scale_x_continuous(breaks = years) +
+  labs(title = "CHPL goods by hub, indexed (2021 = 100)",
+       x = NULL, y = "Index", colour = "Hub") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+
+p3
+ggsave("outputs/fig3_by_hub.png", p3, width = 11, height = 4.2, dpi = 200)
+```
+
+
+---
+
+# Step 7. Before/after tables
+
+Compare the average of 2019 to 2021 with 2022 to 2024 as these are years pre and post invasion. This is so one year does not impact overall results. Check whether CHPL goods changed compared to the control group. Sample is too small for full statistical test so kept the comparison descriptive. 
+
+
+```{r change}
+change <- agg_total |>
+  mutate(period = if_else(year <= 2021, "pre_2019_21", "post_2022_24")) |>
+  group_by(flow, grp, period) |>
+  summarise(avg_usd = mean(value), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = avg_usd) |>
+  mutate(pct_change = 100 * (post_2022_24 / pre_2019_21 - 1))
+
+change
+
+change |>
+  select(flow, grp, pct_change) |>
+  pivot_wider(names_from = grp, values_from = pct_change) |>
+  mutate(gap_percentage_points = CHPL - Control)
+```
+
+Scale check ("how much was replaced?"). This compares the dollar rise in hub exports to Russia with the dollar fall in direct Western exports.
+
+```{r replacement}
+abs_chg <- change |>
+  filter(grp == "CHPL") |>
+  mutate(abs_change_usd = post_2022_24 - pre_2019_21) |>
+  select(flow, abs_change_usd)
+abs_chg
+
+a_fall <- -abs_chg$abs_change_usd[abs_chg$flow == "A_to_RUS"]
+c_rise <-  abs_chg$abs_change_usd[abs_chg$flow == "C_hubs_to_RUS"]
+share  <- c_rise / a_fall
+percent(share, accuracy = 0.1)
+```
+
+
+
+Optional: split by tier. Tiers 1 and 2 are the most sensitive. This is to see whether the most sensitive goods behaved differently. 
+
+```{r tiers}
+tier_change <- raw_ok |>
+  filter(grp == "CHPL") |>
+  left_join(chpl, by = c("code" = "hs6")) |>
+  mutate(tier_group = if_else(tier %in% c("Tier 1", "Tier 2"), "Tiers 1-2", "Tiers 3-4"),
+         period = if_else(year <= 2021, "pre", "post")) |>
+  group_by(flow, tier_group, period, year) |>
+  summarise(value = sum(value), .groups = "drop") |>
+  group_by(flow, tier_group, period) |>
+  summarise(avg = mean(value), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = avg) |>
+  mutate(pct_change = 100 * (post / pre - 1))
+
+tier_change
+```
+
+---
+
+
+ 
+
+```{r robustness}
+suspect <- c("852589", "854149", "854151", "854159", "854800", "880730")
+
+build_change <- function(data) {
+  data |>
+    group_by(flow, grp, year) |>
+    summarise(value = sum(value), .groups = "drop") |>
+    complete(flow, grp, year = years, fill = list(value = 0)) |>
+    mutate(period = if_else(year <= 2021, "pre", "post")) |>
+    group_by(flow, grp, period) |>
+    summarise(avg_usd = mean(value), .groups = "drop") |>
+    pivot_wider(names_from = period, values_from = avg_usd) |>
+    mutate(pct_change = 100 * (post / pre - 1))
+}
+
+change_main   <- build_change(raw_ok)
+change_robust <- build_change(filter(raw_ok, !(grp == "CHPL" & code %in% suspect)))
+
+bind_rows(main = change_main, robust = change_robust, .id = "version") |>
+  select(version, flow, grp, pct_change) |>
+  pivot_wider(names_from = version, values_from = pct_change)
+
+```
+Robustness check: The table above compares the before/after changes with all 50 CHPL codes (main) and without the six codes that had no trade before 2022 (robust). Flows A and C are almost unchanged. Direct exports of sanctioned goods still fell by about 92% and hub exports to Russia still rose by about 361%, against -16% and +128% for food. Exports to the hubs are the exception. Without the six codes, the rise for sanctioned goods is 136%, almost identical to the 135% rise for food, so that flow shows no clear difference between the two groups.
+
+
+
+
+
+
+
+---
+
