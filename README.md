@@ -2,7 +2,8 @@
 Did Sanctions reroute trade through Russia's neighbours? 
 An analysis in R of UN Comtrade data from 2019 to 2024 analysing whether Western exports of sanctions-type goods to Armenia, Kazakhstan and Kyrgyzstan rose while direct exports to Russia fell, and whether those countries' own exports to Russia rose too. 
 
-In short: Direct exports of sanctioned goods to Russia reduced dramatically. The exports of the sanctioned goods to Russia rose sharply, but the rise only replaced 11% of direct trade lost. The pattern is consistent with rerouting but it is not proof. 
+In short: 
+Direct exports of sanctioned goods to Russia reduced dramatically. The exports of the sanctioned goods to Russia rose sharply, but the rise only replaced 11% of direct trade lost. The pattern is consistent with rerouting but it is not proof. 
 
 Data used: 
 Source: UN Comtrade, annual exports as declared by the reporting country in US dollars from 2019 to 2024. 
